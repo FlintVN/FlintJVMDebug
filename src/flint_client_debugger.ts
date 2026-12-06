@@ -32,6 +32,8 @@ export class FlintClientDebugger {
 
     private readonly client: FlintClient;
 
+    private isSys64 : boolean = false;
+
     private rxData: Buffer = Buffer.alloc(256 * 1024);
     private rxDataTotalLength: number = 0;
     private rxDataLengthReceived: number = 0;
@@ -45,7 +47,11 @@ export class FlintClientDebugger {
 
     private tcpMutex = new FlintMutex();
 
-    private variableReferenceMap = new Map<number, FlintVariableValue>;
+    private variableReferenceMap = new Map<bigint, FlintVariableValue>;
+
+    private handleToReference = new Map<number, bigint>;
+    private referenceToHandle = new Map<bigint, number>;
+    private nextHandle: number = 1;
 
     private stopCallback?: (reason?: string) => void;
     private errorCallback?: () => void;
@@ -87,11 +93,13 @@ export class FlintClientDebugger {
                 this.rxDataTotalLength = (this.rxData[1] >>> 6) | (this.rxData[2] << 2) | (this.rxData[3] << 10);
             if(this.rxDataTotalLength > 0 && this.rxDataLengthReceived >= this.rxDataTotalLength) {
                 const cmd = this.rxData[1] & 0x3F;
-                const responseCode = this.rxData[4];
+                const sys64 = (this.rxData[4] & 0x80) != 0;
+                const responseCode = this.rxData[4] & 0x7F;
                 const crc1 = this.rxData[this.rxDataTotalLength - 2] | (this.rxData[this.rxDataTotalLength - 1] << 8);
                 let crc2 = calcCrc(this.rxData, 0, this.rxDataTotalLength - 2);
                 if(crc1 === crc2) {
                     const responseData = Buffer.alloc(this.rxDataTotalLength - 7);
+                    this.isSys64 = sys64;
                     this.rxData.copy(responseData, 0, 5);
                     this.receivedCallback(new FlintDataResponse(cmd, responseCode, responseData));
                     this.receivedCallback = undefined;
@@ -606,13 +614,31 @@ export class FlintClientDebugger {
     }
 
     private addToRefMap(valueInfo: FlintVariableValue) {
-        if((!FlintClientDebugger.isPrimType(valueInfo.type)) && (typeof valueInfo.value === 'number')) {
-            const reference = valueInfo.value as number;
-            if(reference !== 0) {
+        if((!FlintClientDebugger.isPrimType(valueInfo.type)) && (valueInfo.value !== undefined)) {
+            const reference = BigInt(valueInfo.value);
+            if(reference !== 0n) {
                 if(!this.variableReferenceMap.has(reference))
                     this.variableReferenceMap.set(reference, valueInfo);
             }
         }
+    }
+
+    private getHandle(reference: bigint): number {
+        let handle = this.referenceToHandle.get(reference);
+        if(handle === undefined) {
+            handle = this.nextHandle++;
+            if(this.nextHandle > 0x7FFFFFFF)
+                this.nextHandle = 1;
+            this.referenceToHandle.set(reference, handle);
+            this.handleToReference.set(handle, reference);
+        }
+        return handle;
+    }
+
+    private clearReferences() {
+        this.variableReferenceMap.clear();
+        this.handleToReference.clear();
+        this.referenceToHandle.clear();
     }
 
     public async stackFrameRequest(): Promise<StackFrame[] | undefined> {
@@ -667,7 +693,7 @@ export class FlintClientDebugger {
         return false;
     }
 
-    private static getComponentSize(arrayDescriptor: string): number {
+    private getComponentSize(arrayDescriptor: string): number {
         let index = 0;
         if(arrayDescriptor.charAt(index) === '[')
             index++;
@@ -678,6 +704,8 @@ export class FlintClientDebugger {
             case 'S': return 2;
             case 'J':
             case 'D': return 8;
+            case 'L':
+            case '[': return this.isSys64 ? 8 : 4;
             default:  return 4;
         }
     }
@@ -737,24 +765,25 @@ export class FlintClientDebugger {
             else {
                 let reference = 0;
                 let displayValue;
-                if(valueInfos[i].value === undefined)
+                const objRef = (valueInfos[i].value !== undefined) ? BigInt(valueInfos[i].value as number | bigint) : undefined;
+                if(objRef === undefined)
                     displayValue = 'not available';
-                else if(valueInfos[i].value === 0)
+                else if(objRef === 0n)
                     displayValue = 'null';
                 else if(FlintClientDebugger.isArrayType(valueInfos[i].type)) {
-                    const arrayLength = valueInfos[i].size / FlintClientDebugger.getComponentSize(valueInfos[i].type);
+                    const arrayLength = valueInfos[i].size / this.getComponentSize(valueInfos[i].type);
                     let type = FlintClientDebugger.getSimpleNames(valueInfos[i].type)[0];
                     type = FlintClientDebugger.getShortenName(type);
                     type = type.replace('[]', '[' + arrayLength + ']');
                     displayValue = type;
-                    reference = valueInfos[i].value as number;
+                    reference = this.getHandle(objRef);
                 }
                 else {
-                    const str = await this.checkAndReadString(valueInfos[i].value as number, valueInfos[i].type);
+                    const str = await this.checkAndReadString(objRef, valueInfos[i].type);
                     if(str !== undefined)
                         displayValue = str;
                     else {
-                        const biginteger = await this.checkAndReadBigInteger(valueInfos[i].value as number, valueInfos[i].type);
+                        const biginteger = await this.checkAndReadBigInteger(objRef, valueInfos[i].type);
                         if(biginteger != undefined)
                             displayValue = biginteger.toString() + "n";
                         else {
@@ -763,7 +792,7 @@ export class FlintClientDebugger {
                             displayValue = type;
                         }
                     }
-                    reference = valueInfos[i].value as number;
+                    reference = this.getHandle(objRef);
                 }
                 ret.push({name: valueInfos[i].name, value: displayValue.toString(), variablesReference: reference});
             }
@@ -772,7 +801,7 @@ export class FlintClientDebugger {
     }
 
     public async readLocalVariables(frameId: number): Promise<Variable[] | undefined> {
-        this.variableReferenceMap.clear();
+        this.clearReferences();
 
         let stackFrame: FlintStackFrame;
         if(this.currentStackFrames && this.currentStackFrames.length > frameId)
@@ -800,15 +829,18 @@ export class FlintClientDebugger {
         return await this.convertToVariable(valueInfos);
     }
 
-    public async readVariable(reference: number): Promise<Variable[] | undefined> {
+    public async readVariable(handle: number): Promise<Variable[] | undefined> {
+        const reference = this.handleToReference.get(handle);
+        if(reference === undefined)
+            return undefined;
         const variableValue = await this.readVariableRequest(reference);
         if(variableValue !== undefined)
             return this.convertToVariable(variableValue);
         return undefined;
     }
 
-    public async readField(reference: number, fieldName: string): Promise<Variable | undefined> {
-        const variableValue = await this.readVariable(reference);
+    public async readField(handle: number, fieldName: string): Promise<Variable | undefined> {
+        const variableValue = await this.readVariable(handle);
         if(variableValue !== undefined)
             return variableValue.find((item) => item.name === fieldName) as Variable;
         return undefined;
@@ -834,7 +866,13 @@ export class FlintClientDebugger {
         if(!(resp && resp.responseCode === FlintDbgRespCode.DBG_RESP_OK))
             return undefined;
         const size = resp.readU32();
-        let value = (variableType === 2) ? resp.readU64() : resp.readU32();
+        const value = (() => {
+            switch (variableType) {
+                case 0: return resp.readU32();
+                case 2: return resp.readU64();
+                default: return this.isSys64 ? resp.readU64() : resp.readU32();
+            }
+        })();
         const name = localVariableInfo.name;
         if(FlintClientDebugger.isPrimType(localVariableInfo.descriptor))
             return new FlintVariableValue(name, localVariableInfo.descriptor, value, size);
@@ -844,44 +882,56 @@ export class FlintClientDebugger {
                 type = resp.readString();
             if(type === '')
                 type = localVariableInfo.descriptor;
-            const reference = value as number;
+            const reference = BigInt(value);
             const ret = new FlintVariableValue(name, type, reference, size);
             this.addToRefMap(ret);
             return ret;
         }
     }
 
-    private async readFieldRequest(reference: number, fieldInfo: FlintFieldInfo): Promise<FlintVariableValue | undefined> {
-        const txBuff = Buffer.alloc(4 + 2 + fieldInfo.name.length + 1);
-        txBuff[0] = (reference >>> 0) & 0xFF;
-        txBuff[1] = (reference >>> 8) & 0xFF;
-        txBuff[2] = (reference >>> 16) & 0xFF;
-        txBuff[3] = (reference >>> 24) & 0xFF;
-        FlintClientDebugger.putConstUtf8ToBuffer(txBuff, fieldInfo.name, 4);
+    private async readFieldRequest(reference: bigint, fieldInfo: FlintFieldInfo): Promise<FlintVariableValue | undefined> {
+        const buffLen = (this.isSys64 ? 8 : 4) + 2 + fieldInfo.name.length + 1;
+        const txBuff = Buffer.alloc(buffLen);
+        let index = 0;
+        txBuff[index++] = Number((reference >> 0n) & 0xFFn);
+        txBuff[index++] = Number((reference >> 8n) & 0xFFn);
+        txBuff[index++] = Number((reference >> 16n) & 0xFFn);
+        txBuff[index++] = Number((reference >> 24n) & 0xFFn);
+        if (this.isSys64) {
+            txBuff[index++] = Number((reference >> 32n) & 0xFFn);
+            txBuff[index++] = Number((reference >> 40n) & 0xFFn);
+            txBuff[index++] = Number((reference >> 48n) & 0xFFn);
+            txBuff[index++] = Number((reference >> 56n) & 0xFFn);
+        }
+        FlintClientDebugger.putConstUtf8ToBuffer(txBuff, fieldInfo.name, index);
         const resp = await this.sendCmd(FlintDbgCmd.DBG_CMD_READ_FIELD, txBuff);
         if(!(resp && resp.responseCode === FlintDbgRespCode.DBG_RESP_OK))
             return undefined;
-        const isU64 = fieldInfo.descriptor === 'J' || fieldInfo.descriptor === 'D';
+        const c = fieldInfo.descriptor.charAt(0);
+        const isObj = c === 'L' || c === "[";
+        const isU64 = (isObj && this.isSys64) || fieldInfo.descriptor === 'J' || fieldInfo.descriptor === 'D';
         const size = resp.readU32();
-        let value = isU64 ? resp.readU64() : resp.readU32();
+        const isNull = isObj && resp.getDataLength() <= 4;
+        const value = isNull ? 0 : (isU64 ? resp.readU64() : resp.readU32());
         const name = fieldInfo.name;
         if(FlintClientDebugger.isPrimType(fieldInfo.descriptor))
             return new FlintVariableValue(name, fieldInfo.descriptor, value, size);
         else {
             let type = '';
-            if(!isU64)
+            if(isObj)
                 type = resp.readString();
             if(type === '')
                 type = fieldInfo.descriptor;
-            const reference = value as number;
+            const reference = BigInt(value);
             const ret = new FlintVariableValue(name, type, reference, size);
             this.addToRefMap(ret);
             return ret;
         }
     }
 
-    private async readArrayRequest(reference: number, index: number, length: number, arrayType: string): Promise<FlintVariableValue[] | undefined> {
-        const txBuff = Buffer.alloc(12);
+    private async readArrayRequest(reference: bigint, index: number, length: number, arrayType: string): Promise<FlintVariableValue[] | undefined> {
+        const buffLen = this.isSys64 ? 16 : 12;
+        const txBuff = Buffer.alloc(buffLen);
         txBuff[0] = (length >>> 0) & 0xFF;
         txBuff[1] = (length >>> 8) & 0xFF;
         txBuff[2] = (length >>> 16) & 0xFF;
@@ -890,75 +940,78 @@ export class FlintClientDebugger {
         txBuff[5] = (index >>> 8) & 0xFF;
         txBuff[6] = (index >>> 16) & 0xFF;
         txBuff[7] = (index >>> 24) & 0xFF;
-        txBuff[8] = (reference >>> 0) & 0xFF;
-        txBuff[9] = (reference >>> 8) & 0xFF;
-        txBuff[10] = (reference >>> 16) & 0xFF;
-        txBuff[11] = (reference >>> 24) & 0xFF;
+        txBuff[8] = Number((reference >> 0n) & 0xFFn);
+        txBuff[9] = Number((reference >> 8n) & 0xFFn);
+        txBuff[10] = Number((reference >> 16n) & 0xFFn);
+        txBuff[11] = Number((reference >> 24n) & 0xFFn);
+        if (this.isSys64) {
+            txBuff[12] = Number((reference >> 32n) & 0xFFn);
+            txBuff[13] = Number((reference >> 40n) & 0xFFn);
+            txBuff[14] = Number((reference >> 48n) & 0xFFn);
+            txBuff[15] = Number((reference >> 56n) & 0xFFn);
+        }
         const resp = await this.sendCmd(FlintDbgCmd.DBG_CMD_READ_ARRAY, txBuff);
         if(!(resp && resp.responseCode === FlintDbgRespCode.DBG_RESP_OK))
             return undefined;
-        const compSize = FlintClientDebugger.getComponentSize(arrayType);
+        const compSize = this.getComponentSize(arrayType);
         const compType = arrayType.substring(1);
         const actualLength = resp.getDataLength() / compSize;
         const ret: FlintVariableValue[] = [];
-        if(compSize === 1) {
-            for(let i = 0; i < actualLength; i++) {
-                const name = '[' + i + ']';
-                const u8val = resp.readU8();
-                const value = (u8val & 0x80) ? -(0x80 - (u8val & 0x7F)) : u8val;
-                ret.push(new FlintVariableValue(name, compType, value, compSize));
+        if (FlintClientDebugger.isPrimType(compType)) {
+            if(compSize === 1) {
+                for(let i = 0; i < actualLength; i++) {
+                    const name = '[' + i + ']';
+                    const u8val = resp.readU8();
+                    const value = (u8val & 0x80) ? -(0x80 - (u8val & 0x7F)) : u8val;
+                    ret.push(new FlintVariableValue(name, compType, value, compSize));
+                }
             }
-            return ret;
-        }
-        else if(compSize === 2) {
-            for(let i = 0; i < actualLength; i++) {
-                const name = '[' + i + ']';
-                let value = resp.readU16();
-                value = (compType === 'C') ? -(0x8000 - (value & 0x7FFF)) : value;
-                ret.push(new FlintVariableValue(name, compType, value, compSize));
+            else if(compSize === 2) {
+                for(let i = 0; i < actualLength; i++) {
+                    const name = '[' + i + ']';
+                    let value = resp.readU16();
+                    if(compType === 'S' && (value & 0x8000))
+                        value -= 0x10000;
+                    ret.push(new FlintVariableValue(name, compType, value, compSize));
+                }
             }
-            return ret;
-        }
-        else if(compSize === 4) {
-            if(FlintClientDebugger.isPrimType(compType)) {
+            else if(compSize === 4) {
                 for(let i = 0; i < actualLength; i++) {
                     const name = '[' + i + ']';
                     let value = resp.readU32();
                     ret.push(new FlintVariableValue(name, compType, value, compSize));
                 }
-                return ret;
             }
-            else {
+            else if(compSize === 8) {
                 for(let i = 0; i < actualLength; i++) {
-                    const reference = resp.readU32();
                     const name = '[' + i + ']';
-                    if(reference !== 0) {
-                        const sizeAndType = await this.readSizeAndTypeRequest(reference);
-                        if(sizeAndType === undefined)
-                            return undefined;
-                        const size = sizeAndType[0];
-                        const type = sizeAndType[1];
-                        const item = new FlintVariableValue(name, type, reference, size);
-                        this.addToRefMap(item);
-                        ret.push(item);
-                    }
-                    else
-                        ret.push(new FlintVariableValue(name, arrayType.substring(1), reference, 4));
+                    let value = resp.readU64();
+                    ret.push(new FlintVariableValue(name, compType, value, compSize));
                 }
-                return ret;
             }
         }
-        else if(compSize === 8) {
+        else {
             for(let i = 0; i < actualLength; i++) {
+                const reference = this.isSys64 ? resp.readU64() : BigInt(resp.readU32());
                 const name = '[' + i + ']';
-                let value = resp.readU64();
-                ret.push(new FlintVariableValue(name, compType, value, compSize));
+                if(reference !== 0n) {
+                    const sizeAndType = await this.readSizeAndTypeRequest(reference);
+                    if(sizeAndType === undefined)
+                        return undefined;
+                    const size = sizeAndType[0];
+                    const type = sizeAndType[1];
+                    const item = new FlintVariableValue(name, type, reference, size);
+                    this.addToRefMap(item);
+                    ret.push(item);
+                }
+                else
+                    ret.push(new FlintVariableValue(name, arrayType.substring(1), reference, this.isSys64 ? 8 : 4));
             }
-            return ret;
         }
+        return ret;
     }
 
-    private async readVariableRequest(reference: number): Promise<FlintVariableValue[] | undefined> {
+    private async readVariableRequest(reference: bigint): Promise<FlintVariableValue[] | undefined> {
         if(!this.variableReferenceMap.has(reference))
             return undefined;
         const valueInfo = this.variableReferenceMap.get(reference);
@@ -989,7 +1042,7 @@ export class FlintClientDebugger {
                 valueInfo.variable = filedValues;
             }
             else {
-                const length = valueInfo.size / FlintClientDebugger.getComponentSize(valueInfo.type);
+                const length = valueInfo.size / this.getComponentSize(valueInfo.type);
                 const result = await this.readArrayRequest(reference, 0, length, valueInfo.type);
                 if(result === undefined)
                     return undefined;
@@ -999,12 +1052,18 @@ export class FlintClientDebugger {
         return valueInfo.variable;
     }
 
-    private async readSizeAndTypeRequest(reference: number): Promise<[number, string] | undefined> {
-        const txBuff = Buffer.alloc(4);
-        txBuff[0] = (reference >>> 0) & 0xFF;
-        txBuff[1] = (reference >>> 8) & 0xFF;
-        txBuff[2] = (reference >>> 16) & 0xFF;
-        txBuff[3] = (reference >>> 24) & 0xFF;
+    private async readSizeAndTypeRequest(reference: bigint): Promise<[number, string] | undefined> {
+        const txBuff = Buffer.alloc(this.isSys64 ? 8 : 4);
+        txBuff[0] = Number((reference >> 0n) & 0xFFn);
+        txBuff[1] = Number((reference >> 8n) & 0xFFn);
+        txBuff[2] = Number((reference >> 16n) & 0xFFn);
+        txBuff[3] = Number((reference >> 24n) & 0xFFn);
+        if (this.isSys64) {
+            txBuff[4] = Number((reference >> 32n) & 0xFFn);
+            txBuff[5] = Number((reference >> 40n) & 0xFFn);
+            txBuff[6] = Number((reference >> 48n) & 0xFFn);
+            txBuff[7] = Number((reference >> 56n) & 0xFFn);
+        }
         const resp = await this.sendCmd(FlintDbgCmd.DBG_CMD_READ_SIZE_AND_TYPE, txBuff);
         if(!(resp && resp.responseCode === FlintDbgRespCode.DBG_RESP_OK))
             return undefined;
@@ -1013,14 +1072,14 @@ export class FlintClientDebugger {
         return [size, typeName];
     }
 
-    private async readStringValue(strRef: number, isStringBuilder: boolean): Promise<string | undefined> {
+    private async readStringValue(strRef: bigint, isStringBuilder: boolean): Promise<string | undefined> {
         const strValueInfo = this.variableReferenceMap.get(strRef) as FlintVariableValue;
         const fields = (strValueInfo.variable !== undefined) ? strValueInfo.variable : await this.readVariableRequest(strRef);
         const coder = fields?.find((variable) => variable.name === 'coder');
         const value = fields?.find((variable) => variable.name === 'value');
         if(coder === undefined || value === undefined)
             return undefined;
-        const array = value.value ? await this.readArrayRequest(value.value as number, 0, value.size, value.type) : undefined;
+        const array = value.value ? await this.readArrayRequest(BigInt(value.value), 0, value.size, value.type) : undefined;
         if(array === undefined)
             return undefined;
         let count: number | undefined;
@@ -1047,7 +1106,7 @@ export class FlintClientDebugger {
         return String.fromCharCode(...byteArray);
     }
 
-    private async checkAndReadString(reference: number, typeName: string): Promise<string | undefined> {
+    private async checkAndReadString(reference: bigint, typeName: string): Promise<string | undefined> {
         if(reference && !FlintClientDebugger.isPrimType(typeName) && !FlintClientDebugger.isArrayType(typeName)) {
             const className = FlintClientDebugger.getSimpleNames(typeName)[0];
             const classLoader = FlintClassLoader.load(className);
@@ -1066,7 +1125,7 @@ export class FlintClientDebugger {
         return undefined;
     }
 
-    private async readBigIntegerValue(bigintRef: number, bitLimited: number): Promise<bigint | undefined> {
+    private async readBigIntegerValue(bigintRef: bigint, bitLimited: number): Promise<bigint | undefined> {
         const bigintInfo = this.variableReferenceMap.get(bigintRef) as FlintVariableValue;
         const fields = (bigintInfo.variable !== undefined) ? bigintInfo.variable : await this.readVariableRequest(bigintRef);
         const signum = fields?.find((variable) => variable.name === 'signum');
@@ -1079,7 +1138,7 @@ export class FlintClientDebugger {
             return undefined;
         if((mag.size * 8) > bitLimited)
             return undefined;
-        const array = mag.value ? await this.readArrayRequest(mag.value as number, 0, mag.size / 4, mag.type) : undefined;
+        const array = mag.value ? await this.readArrayRequest(BigInt(mag.value), 0, mag.size / 4, mag.type) : undefined;
         if(array === undefined)
             return undefined;
         let ret = 0n;
@@ -1092,7 +1151,7 @@ export class FlintClientDebugger {
         return ret;
     }
 
-    private async checkAndReadBigInteger(reference: number, typeName: string): Promise<bigint | undefined> {
+    private async checkAndReadBigInteger(reference: bigint, typeName: string): Promise<bigint | undefined> {
         if(reference && !FlintClientDebugger.isPrimType(typeName) && !FlintClientDebugger.isArrayType(typeName)) {
             const className = FlintClientDebugger.getSimpleNames(typeName)[0];
             if(className === 'java/math/BigInteger')

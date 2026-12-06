@@ -1,7 +1,7 @@
 
 import fs = require('fs');
 import path = require('path');
-import * as AdmZip from "adm-zip";
+import AdmZip = require('adm-zip');
 import {
     FlintConstClass,
     FlintConstSting,
@@ -173,7 +173,7 @@ export class FlintClassLoader {
             const clsData = FlintClassLoader.findAndReadClassFormModules(className + '.class');
             if(!clsData)
                 throw 'Could not load ' + '"' + className + '"';
-            FlintClassLoader.classLoaderDictionary.set(className, new FlintClassLoader(clsData));
+            FlintClassLoader.classLoaderDictionary.set(className, new FlintClassLoader(clsData, className));
         }
         return FlintClassLoader.classLoaderDictionary.get(className) as FlintClassLoader;
     }
@@ -182,7 +182,7 @@ export class FlintClassLoader {
         FlintClassLoader.classLoaderDictionary.clear();
     }
 
-    private constructor(data: Buffer) {
+    private constructor(data: Buffer, className: string) {
         let index = 0;
         this.magic = FlintClassLoader.readU32(data, index);
         index += 4;
@@ -351,8 +351,12 @@ export class FlintClassLoader {
                     this.innerClasses = (tmp[1] as FlintInnerClassesAttribute).classes;
             }
         }
-        if(!sourceFile)
-            throw 'No source file information available';
+        if(!sourceFile) {
+            const slash = className.lastIndexOf('/');
+            const dollar = className.indexOf('$', slash + 1);
+            const outerClassName = (dollar > slash + 1) ? className.substring(0, dollar) : className;
+            sourceFile = outerClassName + '.java';
+        }
         this.sourceFile = sourceFile.replace(/\\/g, '\/');
     }
 
