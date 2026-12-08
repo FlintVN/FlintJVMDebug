@@ -1,4 +1,10 @@
 # Change Log
+## V2.2.0
+- Update to be compatible with [`FlintJVM V2.7.0`](https://github.com/FlintVN/FlintJVM/releases/tag/V2.7.0).
+- Support debugging FlintJVM running on 64-bit systems (object references are 8 bytes, detected via bit 7 of the response code). Debugging FlintJVM on 32-bit systems works as before.
+- Fix: String/BigInteger values were not displayed and objects could not be expanded in some cases.
+- Fix: char[] elements were displayed as wrong characters and negative short[] elements were displayed as large positive numbers.
+- Use the outer class's source file when a class has no SourceFile attribute (e.g. nested/anonymous classes).
 ## V2.1.2
 - Check to ensure the port parameter is specified and display an error message if the user has not specified it.
 ## V2.1.1
