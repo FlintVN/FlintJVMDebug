@@ -185,12 +185,13 @@ export class FlintDebugSession extends LoggingDebugSession {
         this.initClient(flintClient);
         if(!await this.clientDebugger?.connect())
             return this.sendErrorResponse(response, 1, 'Could not connect to ' + flintClient.toString());
-        const resp = await this.clientDebugger?.startDebugSessionRequest(name, 2000);
-        if(!resp)
-            return this.sendErrorResponse(response, 1, 'Error while requesting to start Debug Session');
         
         if(!(await this.installFile(filePath, name)))
             return this.sendErrorResponse(response, 1, 'Installation failed: ' + name.replace(/\\/g, '/'));
+
+        const resp = await this.clientDebugger?.startDebugSessionRequest(name, 2000);
+        if(!resp)
+            return this.sendErrorResponse(response, 1, 'Error while requesting to start Debug Session');
 
         const rmBkpRet = await this.clientDebugger?.removeAllBreakPoints();
         if(rmBkpRet) {
